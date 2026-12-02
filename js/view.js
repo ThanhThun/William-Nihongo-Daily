@@ -880,7 +880,7 @@ class AdminView {
     });
 
     const sheetDropdown =
-      importDraft.sheetNames && importDraft.sheetNames.length > 1
+      !importDraft.isMultiSheet && importDraft.sheetNames && importDraft.sheetNames.length > 1
         ? renderCustomDropdown({
             id: "importSheetDropdown",
             name: "import-sheet",
@@ -891,11 +891,19 @@ class AdminView {
           })
         : "";
 
+    const importStats = importDraft.importStats || model.computeImportStats(importDraft.previewDays || []);
+    const importSourceBadge =
+      importDraft.sourceType === "xlsx-3sheet"
+        ? `<div class="nd-badge is-success" style="display:inline-flex; margin-top:10px; padding:6px 10px;">✓ Đã tự động ghép 3 sheet Excel (LoTrinh + Flashcards + HoiThoai): ${importStats.days} ngày • ${importStats.cards} flashcards • ${importStats.dialogues} hội thoại (${importStats.dialogueLines} câu)</div>`
+        : importDraft.sourceType === "json"
+        ? `<div class="nd-badge is-success" style="display:inline-flex; margin-top:10px; padding:6px 10px;">✓ Đã nạp tệp JSON trọn bộ: ${importStats.days} ngày • ${importStats.cards} flashcards • ${importStats.dialogues} hội thoại (${importStats.dialogueLines} câu)</div>`
+        : "";
+
     const previewRows = (importDraft.previewDays || []).slice(0, 8);
     const previewHtml = previewRows.length
       ? `
         <div style="margin-top:20px; padding-top:18px; border-top:1px solid var(--dark-border);">
-          <h3 style="margin:0 0 12px; font-size:15.5px;">Xem trước dữ liệu (${importDraft.previewDays.length} ngày đã nhận diện)</h3>
+          <h3 style="margin:0 0 12px; font-size:15.5px;">Xem trước dữ liệu (${importStats.days} ngày • ${importStats.cards} thẻ • ${importStats.dialogues} hội thoại)</h3>
           <div class="admin-grid-2">
             <div>${modeDropdown}</div>
             <div class="admin-field">
@@ -919,7 +927,8 @@ class AdminView {
                   <th>Ngày</th>
                   <th>Tuần</th>
                   <th>Nội dung học mới</th>
-                  <th>Thẻ tự sinh</th>
+                  <th>Flashcards</th>
+                  <th>Hội thoại</th>
                 </tr>
               </thead>
               <tbody>
@@ -931,6 +940,7 @@ class AdminView {
                     <td>${escapeHtml(d.week)}</td>
                     <td>${escapeHtml(d.topic)}</td>
                     <td>${(d.cards || []).length} thẻ</td>
+                    <td>${d.dialogue && Array.isArray(d.dialogue.lines) && d.dialogue.lines.length ? `${d.dialogue.lines.length} câu` : "—"}</td>
                   </tr>
                 `
                   )
@@ -953,8 +963,8 @@ class AdminView {
       <section class="admin-panel">
         <div class="admin-panel-head">
           <div>
-            <h2>Import Excel / CSV hoặc Đồng bộ Google Sheets</h2>
-            <span class="admin-panel-sub">Tự động nhận diện cột Ngày, Tuần, Nội dung học mới, Ôn bài cũ, Thực hành, Video gợi ý, Ghi chú.</span>
+            <h2>Import Excel (1 hoặc 3 sheet) / JSON / CSV hoặc Google Sheets</h2>
+            <span class="admin-panel-sub">Hỗ trợ tự động ghép Excel 3 sheet (LoTrinh + Flashcards + HoiThoai), nhập trọn bộ JSON, hoặc file 1 sheet / CSV.</span>
           </div>
           <button type="button" class="btn-admin-ghost" data-action="download-template-xlsx">
             ⬇ Tải file Excel mẫu (.xlsx)
@@ -963,13 +973,14 @@ class AdminView {
 
         <div class="admin-grid-2">
           <div>
-            <h3 style="margin:0 0 10px; font-size:14.5px;">1. Tải lên file Excel / CSV</h3>
+            <h3 style="margin:0 0 10px; font-size:14.5px;">1. Tải lên file Excel / JSON / CSV</h3>
             <label class="dropzone" for="excelFileInput" style="display:block;">
               <div style="font-size:26px; margin-bottom:6px;">📊</div>
-              <div style="font-weight:700;">Bấm chọn file .xlsx, .xls hoặc .csv</div>
-              <div style="font-size:12px; color:var(--dark-muted); margin-top:4px;">Đọc trực tiếp trên trình duyệt bằng SheetJS</div>
-              <input type="file" id="excelFileInput" accept=".xlsx,.xls,.csv" style="display:none;" />
+              <div style="font-weight:700;">Bấm chọn file .xlsx, .xls, .json hoặc .csv</div>
+              <div style="font-size:12px; color:var(--dark-muted); margin-top:4px;">Tự động nhận diện Excel 3 sheet (LoTrinh + Flashcards + HoiThoai) & JSON trọn bộ</div>
+              <input type="file" id="excelFileInput" accept=".xlsx,.xls,.csv,.json" style="display:none;" />
             </label>
+            ${importSourceBadge}
             ${sheetDropdown ? `<div style="margin-top:12px;">${sheetDropdown}</div>` : ""}
           </div>
 

@@ -1764,6 +1764,11 @@ class CurriculumModel {
       const video = pickField(row, ["video", "youtube"]);
       const notes = pickField(row, ["ghi chú", "mẹo", "note", "tip"]);
       const status = pickField(row, ["trạng thái", "status"]).toLowerCase();
+      const visibilityRaw = pickField(row, ["hiển thị", "visibility", "hidden"]).toLowerCase();
+      const isHidden =
+        visibilityRaw.includes("ẩn") ||
+        visibilityRaw.includes("hidden") ||
+        visibilityRaw === "false";
 
       const dayObj = {
         day: dayNum,
@@ -1775,7 +1780,7 @@ class CurriculumModel {
         video,
         notes,
         completed: status.includes("xong") || status.includes("hoàn thành") || status === "done",
-        hidden: false,
+        hidden: isHidden,
         cards: [],
         dialogue: null
       };
@@ -1837,14 +1842,295 @@ class CurriculumModel {
     });
   }
 
-  commitImportedDays({ days, mode = "new", title = "", sourceUrl = "", startHidden = false }) {
+  computeImportStats(days) {
+    const list = Array.isArray(days) ? days : [];
+    let cards = 0;
+    let dialogues = 0;
+    let dialogueLines = 0;
+    list.forEach((d) => {
+      cards += Array.isArray(d.cards) ? d.cards.length : 0;
+      if (d.dialogue && Array.isArray(d.dialogue.lines) && d.dialogue.lines.length) {
+        dialogues += 1;
+        dialogueLines += d.dialogue.lines.length;
+      }
+    });
+    return { days: list.length, cards, dialogues, dialogueLines };
+  }
+
+  _normalizeSheetKey(name) {
+    return String(name || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[đĐ]/g, "d")
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .toLowerCase();
+  }
+
+  _pickRowField(obj, keywords) {
+    if (!obj || typeof obj !== "object") return "";
+    const keys = Object.keys(obj);
+    for (const kw of keywords) {
+      const target = kw.toLowerCase();
+      const foundKey = keys.find((k) => k.toLowerCase().includes(target));
+      if (foundKey && obj[foundKey] !== undefined && obj[foundKey] !== null && String(obj[foundKey]).trim() !== "") {
+        return String(obj[foundKey]).trim();
+      }
+    }
+    return "";
+  }
+
+  parseMultiSheetWorkbook(workbook, sheetToJsonFn) {
+    if (!workbook || !Array.isArray(workbook.SheetNames) || typeof sheetToJsonFn !== "function") {
+      return { isMultiSheet: false, days: [], stats: null };
+    }
+
+    const findSheetName = (candidates) =>
+      workbook.SheetNames.find((name) => {
+        const norm = this._normalizeSheetKey(name);
+        return candidates.some((c) => norm === c || norm.includes(c));
+      });
+
+    const loTrinhSheet = findSheetName(["lotrinh", "curriculum", "roadmap"]);
+    const flashcardsSheet = findSheetName(["flashcards", "flashcard", "thehoc"]);
+    const hoiThoaiSheet = findSheetName(["hoithoai", "dialogue", "dialogues"]);
+
+    // Chỉ kích hoạt chế độ 3 sheet khi tìm thấy LoTrinh đi kèm ít nhất Flashcards hoặc HoiThoai
+    if (!loTrinhSheet || (!flashcardsSheet && !hoiThoaiSheet)) {
+      return { isMultiSheet: false, days: [], stats: null };
+    }
+
+    const loTrinhRows = sheetToJsonFn(workbook.Sheets[loTrinhSheet]) || [];
+    const days = this.parseRowsToDays(loTrinhRows, { autoGenCards: false });
+    if (!days.length) {
+      return { isMultiSheet: false, days: [], stats: null };
+    }
+
+    const dayMap = new Map();
+    days.forEach((d) => dayMap.set(Number(d.day), d));
+
+    // 1. Nạp sheet Flashcards
+    if (flashcardsSheet) {
+      const fcRows = sheetToJsonFn(workbook.Sheets[flashcardsSheet]) || [];
+      fcRows.forEach((row, idx) => {
+        const dayRaw = this._pickRowField(row, ["ngày", "day"]);
+        const front = this._pickRowField(row, ["mặt trước", "front", "tiếng nhật", "jp", "kana"]);
+        if (!dayRaw || !front) return;
+        const m = String(dayRaw).match(/\d+/);
+        if (!m) return;
+        const dayNum = Number(m[0]);
+        const dayObj = dayMap.get(dayNum);
+        if (!dayObj) return;
+
+        const rawType = this._pickRowField(row, ["loại", "type"]).toLowerCase();
+        const type = ["kana", "vocab", "dialogue"].includes(rawType)
+          ? rawType
+          : front.length === 1
+          ? "kana"
+          : "vocab";
+
+        dayObj.cards.push({
+          id: `d${dayNum}-c${dayObj.cards.length + 1}`,
+          type,
+          front,
+          romaji: this._pickRowField(row, ["romaji", "phiên âm"]),
+          vi: this._pickRowField(row, ["nghĩa vi", "tiếng việt", "vi", "meaning_vi"]),
+          en: this._pickRowField(row, ["nghĩa en", "tiếng anh", "en", "meaning_en"]),
+          hint: this._pickRowField(row, ["gợi ý", "hint", "mẹo"])
+        });
+      });
+    }
+
+    // 2. Nạp sheet HoiThoai
+    if (hoiThoaiSheet) {
+      const htRows = sheetToJsonFn(workbook.Sheets[hoiThoaiSheet]) || [];
+      htRows.forEach((row) => {
+        const dayRaw = this._pickRowField(row, ["ngày", "day"]);
+        if (!dayRaw) return;
+        const m = String(dayRaw).match(/\d+/);
+        if (!m) return;
+        const dayNum = Number(m[0]);
+        const dayObj = dayMap.get(dayNum);
+        if (!dayObj) return;
+
+        const title = this._pickRowField(row, ["tiêu đề hội thoại", "tiêu đề", "dialogue title", "title"]);
+        const contextEn = this._pickRowField(row, ["ngữ cảnh en", "ngữ cảnh", "context"]);
+        const recycledRaw = this._pickRowField(row, ["từ tái sử dụng", "tái sử dụng", "recycled"]);
+        const notesRaw = this._pickRowField(row, ["ghi chú văn hóa", "văn hóa", "cultural"]);
+        const speaker = this._pickRowField(row, ["người nói", "speaker"]);
+        const jp = this._pickRowField(row, ["tiếng nhật", "jp", "câu thoại"]);
+        const romaji = this._pickRowField(row, ["romaji", "phiên âm"]);
+        const vi = this._pickRowField(row, ["nghĩa vi", "tiếng việt", "vi"]);
+        const en = this._pickRowField(row, ["nghĩa en", "tiếng anh", "en"]);
+
+        if (!jp && !title) return;
+
+        if (!dayObj.dialogue) {
+          dayObj.dialogue = {
+            title: title || `Hội thoại thực tế Ngày ${dayNum}`,
+            contextEn: contextEn || "",
+            recycled: [],
+            lines: [],
+            culturalNotes: []
+          };
+        } else {
+          if (title && dayObj.dialogue.title === `Hội thoại thực tế Ngày ${dayNum}`) {
+            dayObj.dialogue.title = title;
+          }
+          if (contextEn && !dayObj.dialogue.contextEn) {
+            dayObj.dialogue.contextEn = contextEn;
+          }
+        }
+
+        if (recycledRaw) {
+          const sep = recycledRaw.includes(";") ? ";" : ",";
+          recycledRaw
+            .split(sep)
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .forEach((item) => {
+              if (!dayObj.dialogue.recycled.includes(item)) {
+                dayObj.dialogue.recycled.push(item);
+              }
+            });
+        }
+
+        if (notesRaw) {
+          notesRaw
+            .split("|")
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .forEach((note) => {
+              if (!dayObj.dialogue.culturalNotes.includes(note)) {
+                dayObj.dialogue.culturalNotes.push(note);
+              }
+            });
+        }
+
+        if (jp) {
+          dayObj.dialogue.lines.push({
+            speaker: speaker || (dayObj.dialogue.lines.length % 2 === 0 ? "A" : "B"),
+            jp,
+            romaji,
+            vi,
+            en
+          });
+        }
+      });
+    }
+
+    return {
+      isMultiSheet: true,
+      days,
+      stats: this.computeImportStats(days)
+    };
+  }
+
+  parseJsonCurriculum(jsonText) {
+    let parsed;
+    try {
+      parsed = JSON.parse(String(jsonText || ""));
+    } catch (e) {
+      throw new Error("Tệp JSON không đúng cú pháp. Vui lòng kiểm tra lại định dạng tệp.");
+    }
+
+    let rawDays = null;
+    let title = "";
+    let description = "";
+
+    if (Array.isArray(parsed)) {
+      rawDays = parsed;
+    } else if (parsed && Array.isArray(parsed.days)) {
+      rawDays = parsed.days;
+      title = parsed.title ? String(parsed.title).trim() : "";
+      description = parsed.description ? String(parsed.description).trim() : "";
+    } else if (parsed && Array.isArray(parsed.versions) && parsed.versions.length && Array.isArray(parsed.versions[0].days)) {
+      const firstVer = parsed.versions[0];
+      rawDays = firstVer.days;
+      title = firstVer.title ? String(firstVer.title).trim() : "";
+      description = firstVer.description ? String(firstVer.description).trim() : "";
+    }
+
+    if (!Array.isArray(rawDays) || !rawDays.length) {
+      throw new Error("Không tìm thấy danh sách ngày học (mảng 'days') trong tệp JSON.");
+    }
+
+    const days = rawDays
+      .map((item, idx) => {
+        if (!item || typeof item !== "object") return null;
+        const dayNum = Number(item.day) || idx + 1;
+        const topic = String(item.topic || item.title || `Ngày ${dayNum}`).trim();
+        const cards = Array.isArray(item.cards)
+          ? item.cards
+              .filter((c) => c && String(c.front || "").trim())
+              .map((c, cIdx) => ({
+                id: String(c.id || `d${dayNum}-c${cIdx + 1}`),
+                type: ["kana", "vocab", "dialogue"].includes(c.type) ? c.type : "vocab",
+                front: String(c.front || "").trim(),
+                romaji: String(c.romaji || "").trim(),
+                vi: String(c.vi || "").trim(),
+                en: String(c.en || "").trim(),
+                hint: String(c.hint || "").trim()
+              }))
+          : [];
+
+        let dialogue = null;
+        if (item.dialogue && Array.isArray(item.dialogue.lines) && item.dialogue.lines.length) {
+          dialogue = {
+            title: String(item.dialogue.title || `Hội thoại thực tế Ngày ${dayNum}`).trim(),
+            contextEn: String(item.dialogue.contextEn || "").trim(),
+            recycled: Array.isArray(item.dialogue.recycled)
+              ? item.dialogue.recycled.map((r) => String(r || "").trim()).filter(Boolean)
+              : [],
+            lines: item.dialogue.lines
+              .filter((l) => l && String(l.jp || "").trim())
+              .map((l, lIdx) => ({
+                speaker: String(l.speaker || (lIdx % 2 === 0 ? "A" : "B")).trim(),
+                jp: String(l.jp || "").trim(),
+                romaji: String(l.romaji || "").trim(),
+                vi: String(l.vi || "").trim(),
+                en: String(l.en || "").trim()
+              })),
+            culturalNotes: Array.isArray(item.dialogue.culturalNotes)
+              ? item.dialogue.culturalNotes.map((n) => String(n || "").trim()).filter(Boolean)
+              : []
+          };
+          if (!dialogue.lines.length) dialogue = null;
+        }
+
+        return {
+          day: dayNum,
+          week: String(item.week || `Tuần ${Math.ceil(dayNum / 7)}`).trim(),
+          title: String(item.title || topic).trim(),
+          topic,
+          review: String(item.review || "").trim(),
+          practice: String(item.practice || "").trim(),
+          video: String(item.video || "").trim(),
+          notes: String(item.notes || "").trim(),
+          completed: Boolean(item.completed),
+          hidden: Boolean(item.hidden),
+          cards,
+          dialogue
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => Number(a.day) - Number(b.day));
+
+    return {
+      title,
+      description,
+      days,
+      stats: this.computeImportStats(days)
+    };
+  }
+
+  commitImportedDays({ days, mode = "new", title = "", description = "", sourceUrl = "", startHidden = false }) {
     if (!Array.isArray(days) || !days.length) return null;
 
     if (mode === "new") {
       const newVer = {
         id: "ver-" + Date.now(),
         title: (title || "").trim() || `30 ngày ver${this.state.versions.length + 1}`,
-        description: sourceUrl ? "Đồng bộ từ Google Sheets" : "Nhập từ tệp Excel / CSV",
+        description: (description || "").trim() || (sourceUrl ? "Đồng bộ từ Google Sheets" : "Nhập từ tệp Excel / CSV / JSON"),
         sourceUrl: sourceUrl || "",
         hidden: Boolean(startHidden),
         days
@@ -1870,8 +2156,11 @@ class CurriculumModel {
         existing.practice = impDay.practice || existing.practice;
         existing.video = impDay.video || existing.video;
         existing.notes = impDay.notes || existing.notes;
-        if (!existing.cards.length && impDay.cards.length) {
+        if (impDay.cards && impDay.cards.length && (!existing.cards.length || impDay.cards.some((c) => c.romaji))) {
           existing.cards = impDay.cards;
+        }
+        if (impDay.dialogue && Array.isArray(impDay.dialogue.lines) && impDay.dialogue.lines.length) {
+          existing.dialogue = impDay.dialogue;
         }
       } else {
         target.days.push(impDay);

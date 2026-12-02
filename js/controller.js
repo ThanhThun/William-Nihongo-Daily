@@ -504,6 +504,10 @@ class AdminController {
       sheetUrl: "",
       saveMode: "new",
       title: "",
+      description: "",
+      sourceType: "",
+      isMultiSheet: false,
+      importStats: null,
       startHidden: true,
       previewDays: []
     };
@@ -587,7 +591,10 @@ class AdminController {
     const ws = this.importDraft.workbook.Sheets[sheetName];
     const rows = window.XLSX.utils.sheet_to_json(ws, { defval: "" });
     this.importDraft.selectedSheet = sheetName;
+    this.importDraft.isMultiSheet = false;
+    this.importDraft.sourceType = "xlsx-single";
     this.importDraft.previewDays = this.model.parseRowsToDays(rows, { autoGenCards: true });
+    this.importDraft.importStats = this.model.computeImportStats(this.importDraft.previewDays);
     this.render();
   }
 
@@ -610,6 +617,10 @@ class AdminController {
         return;
       }
       this.importDraft.previewDays = days;
+      this.importDraft.isMultiSheet = false;
+      this.importDraft.sourceType = "gsheet";
+      this.importDraft.description = "";
+      this.importDraft.importStats = this.model.computeImportStats(days);
       this.importDraft.title = `30 ngày ver${this.model.state.versions.length + 1}`;
       showToast(`Đã tải ${days.length} ngày từ Google Sheets!`, "success");
       this.render();
@@ -775,11 +786,42 @@ class AdminController {
       fileInput.addEventListener("change", (e) => {
         const file = e.target.files && e.target.files[0];
         if (!file) return;
+        const lowerName = file.name.toLowerCase();
         const reader = new FileReader();
-        if (file.name.toLowerCase().endsWith(".csv")) {
+        if (lowerName.endsWith(".json")) {
+          reader.onload = (ev) => {
+            try {
+              const res = this.model.parseJsonCurriculum(ev.target.result);
+              this.importDraft.workbook = null;
+              this.importDraft.sheetNames = [];
+              this.importDraft.selectedSheet = "";
+              this.importDraft.isMultiSheet = false;
+              this.importDraft.sourceType = "json";
+              this.importDraft.previewDays = res.days;
+              this.importDraft.importStats = res.stats;
+              this.importDraft.title = res.title || file.name.replace(/\.json$/i, "");
+              this.importDraft.description = res.description || "Nhập từ tệp JSON trọn bộ";
+              showToast(
+                `Đã đọc JSON: ${res.stats.days} ngày, ${res.stats.cards} thẻ, ${res.stats.dialogues} hội thoại!`,
+                "success"
+              );
+              this.render();
+            } catch (err) {
+              showToast(err && err.message ? err.message : "Không thể đọc tệp JSON.", "warn");
+            }
+          };
+          reader.readAsText(file, "UTF-8");
+        } else if (lowerName.endsWith(".csv")) {
           reader.onload = (ev) => {
             const rows = this.model.parseDelimitedText(ev.target.result);
+            this.importDraft.workbook = null;
+            this.importDraft.sheetNames = [];
+            this.importDraft.selectedSheet = "";
+            this.importDraft.isMultiSheet = false;
+            this.importDraft.sourceType = "csv";
+            this.importDraft.description = "";
             this.importDraft.previewDays = this.model.parseRowsToDays(rows, { autoGenCards: true });
+            this.importDraft.importStats = this.model.computeImportStats(this.importDraft.previewDays);
             this.importDraft.title = file.name.replace(/\.csv$/i, "");
             showToast(`Đã đọc ${this.importDraft.previewDays.length} ngày từ file CSV.`, "success");
             this.render();
@@ -787,18 +829,38 @@ class AdminController {
           reader.readAsText(file, "UTF-8");
         } else if (window.XLSX) {
           reader.onload = (ev) => {
-            const wb = window.XLSX.read(new Uint8Array(ev.target.result), { type: "array" });
-            this.importDraft.workbook = wb;
-            this.importDraft.sheetNames = wb.SheetNames || [];
-            this.importDraft.title = file.name.replace(/\.(xlsx|xls)$/i, "");
-            if (wb.SheetNames.length) {
-              this.loadWorkbookSheet(wb.SheetNames[0]);
-              showToast(`Đã đọc file Excel (${this.importDraft.previewDays.length} ngày).`, "success");
+            try {
+              const wb = window.XLSX.read(new Uint8Array(ev.target.result), { type: "array" });
+              this.importDraft.workbook = wb;
+              this.importDraft.sheetNames = wb.SheetNames || [];
+              this.importDraft.title = file.name.replace(/\.(xlsx|xls)$/i, "");
+              const multi = this.model.parseMultiSheetWorkbook(wb, (ws) =>
+                window.XLSX.utils.sheet_to_json(ws, { defval: "" })
+              );
+              if (multi.isMultiSheet) {
+                this.importDraft.isMultiSheet = true;
+                this.importDraft.sourceType = "xlsx-3sheet";
+                this.importDraft.selectedSheet = "";
+                this.importDraft.description = "Nhập từ tệp Excel 3 sheet (LoTrinh + Flashcards + HoiThoai)";
+                this.importDraft.previewDays = multi.days;
+                this.importDraft.importStats = multi.stats;
+                showToast(
+                  `Đã đọc Excel 3 sheet: ${multi.stats.days} ngày, ${multi.stats.cards} thẻ, ${multi.stats.dialogues} hội thoại!`,
+                  "success"
+                );
+                this.render();
+              } else if (wb.SheetNames.length) {
+                this.importDraft.description = "";
+                this.loadWorkbookSheet(wb.SheetNames[0]);
+                showToast(`Đã đọc file Excel (${this.importDraft.previewDays.length} ngày).`, "success");
+              }
+            } catch (err) {
+              showToast("Không thể đọc tệp Excel. Vui lòng kiểm tra lại định dạng tệp.", "warn");
             }
           };
           reader.readAsArrayBuffer(file);
         } else {
-          showToast("Chưa nạp được thư viện SheetJS. Vui lòng dùng file .csv hoặc kết nối mạng.", "warn");
+          showToast("Chưa nạp được thư viện SheetJS. Vui lòng dùng file .json / .csv hoặc kết nối mạng.", "warn");
         }
       });
     }
@@ -832,6 +894,10 @@ class AdminController {
           return;
         }
         this.importDraft.previewDays = days;
+        this.importDraft.isMultiSheet = false;
+        this.importDraft.sourceType = "paste";
+        this.importDraft.description = "";
+        this.importDraft.importStats = this.model.computeImportStats(days);
         this.importDraft.title = `30 ngày ver${this.model.state.versions.length + 1}`;
         showToast(`Đã phân tích ${days.length} ngày từ dữ liệu dán!`, "success");
         this.render();
@@ -847,11 +913,16 @@ class AdminController {
           days: this.importDraft.previewDays,
           mode: this.importDraft.saveMode,
           title: titleInput ? titleInput.value : this.importDraft.title,
+          description: this.importDraft.description,
           sourceUrl: this.importDraft.sheetUrl,
           startHidden: hiddenToggle ? hiddenToggle.checked : true
         });
         if (saved) {
           this.importDraft.previewDays = [];
+          this.importDraft.isMultiSheet = false;
+          this.importDraft.sourceType = "";
+          this.importDraft.importStats = null;
+          this.importDraft.description = "";
           showToast(`Đã lưu lộ trình "${saved.title}" thành công!`, "success");
           this.model.setAdminTab("visibility");
           this.render();
@@ -863,6 +934,10 @@ class AdminController {
     if (clearPreviewBtn) {
       clearPreviewBtn.addEventListener("click", () => {
         this.importDraft.previewDays = [];
+        this.importDraft.isMultiSheet = false;
+        this.importDraft.sourceType = "";
+        this.importDraft.importStats = null;
+        this.importDraft.description = "";
         this.render();
       });
     }
